@@ -77,8 +77,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.warning("kanban dispatcher: invalid kanban.failure_limit=%r; using default %d",
                        raw_failure_limit, kb.DEFAULT_FAILURE_LIMIT)
         failure_limit = kb.DEFAULT_FAILURE_LIMIT
-    if failure_limit < 1:
-        logger.warning("kanban dispatcher: kanban.failure_limit=%r is below 1; using default %d",
+    if failure_limit < 0:
+        logger.warning("kanban dispatcher: kanban.failure_limit=%r is below 0; using default %d",
                        raw_failure_limit, kb.DEFAULT_FAILURE_LIMIT)
         failure_limit = kb.DEFAULT_FAILURE_LIMIT
 
