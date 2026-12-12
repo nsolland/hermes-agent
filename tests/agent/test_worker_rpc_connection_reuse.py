@@ -271,3 +271,21 @@ def test_an_owner_error_reply_keeps_the_connection_for_the_next_call(owner, tmp_
     assert rpc('worker.persist') == {'n': 2}
     assert owner.requests == ['fail', 'worker.persist']
     assert (owner.connections, owner.tickets) == (1, 1)
+
+
+def test_persistence_receipt_wait_exceeds_owner_transcript_write_patience(tmp_path, monkeypatch):
+    from agent.runtime_session_store import WorkerRPC
+    from persistence.sqlite._holder import StoreHolder
+    class Link:
+        def send(self, request_id, message):
+            self.request_id = request_id
+        def receive(self, timeout):
+            waits.append(timeout)
+            return {'id': self.request_id, 'result': {'ok': True}}
+    waits = []
+    rpc = WorkerRPC(tmp_path)
+    monkeypatch.setattr(rpc, '_connection', lambda: Link())
+    assert rpc('worker.persist') == {'ok': True}
+    assert rpc('worker.read') == {'ok': True}
+    assert waits[0] > StoreHolder._TRANSCRIPT_WRITE_PATIENCE_S
+    assert waits[1] == 20
