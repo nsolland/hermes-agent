@@ -2004,6 +2004,12 @@ def try_activate_fallback(agent, reason: FailoverReason | None = None, reset_at=
         unavailable = agent._unavailable_fallback_keys
         fb_provider = (fb.get("provider") or "").strip().lower()
         fb_model = (fb.get("model") or "").strip()
+        if reason in (FailoverReason.rate_limit, FailoverReason.upstream_rate_limit):
+            from agent.backend_identity import BackendIdentity, same_configured_quota_group
+            current = BackendIdentity.build(agent.provider, agent.model, getattr(agent, "base_url", None))
+            if same_configured_quota_group(current, fb, agent._fallback_chain):
+                logger.info("Fallback skip: %s/%s shares the quota surface that just failed", fb_provider, fb_model)
+                continue
         if _should_skip_fallback_candidate(agent, fb, fb_key, fb_provider, fb_model, unavailable):
             continue
 
