@@ -194,7 +194,12 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                # A receipted write may legitimately wait 60 s for the owner's
+                # transcript writer mutex. The former 20 s transport deadline
+                # abandoned live writes and stranded their durable outboxes.
+                # Keep the normal RPC deadline, but allow the writer's full
+                # patience plus transport/queue headroom for persistence.
+                response = link.receive(90 if method == 'worker.persist' else 20)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
