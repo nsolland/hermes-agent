@@ -128,3 +128,35 @@ class TestUnknownAxesNeverStrand:
         failed = _id("custom")
         candidate = _id("custom", "some-model")
         assert not should_skip_candidate(candidate, failed, FailureScope.MODEL)
+
+
+def test_explicit_quota_aliases_do_not_assume_shared_provider_or_model():
+    from agent.backend_identity import same_configured_quota_group
+    direct = {"provider":"nous", "model":"m", "quota_group":"account-a"}
+    proxy = {"provider":"custom", "model":"m", "base_url":"http://localhost:8797/v1", "quota_group":"account-a"}
+    other = {**proxy, "quota_group":"account-b"}
+    live = BackendIdentity.build("nous", "m", "https://example.invalid/v1")
+    assert same_configured_quota_group(live, proxy, [direct, proxy])
+    assert not same_configured_quota_group(live, other, [direct, other])
+    assert not same_configured_quota_group(live, proxy, [dict(direct, quota_group=None), proxy])
+    assert not same_configured_quota_group(live, proxy, [direct, dict(direct, quota_group="different"), proxy])
+    assert not same_configured_quota_group(BackendIdentity.build("nous", "other"), proxy, [direct, proxy])
+    assert not same_configured_quota_group(BackendIdentity.build("custom", "m", "http://other:8797/v1"), direct, [direct, proxy])
+
+
+def test_fallback_walk_skips_shared_quota_only_on_rate_limit():
+    from types import SimpleNamespace
+    from agent import chat_completion_helpers as helpers
+    from agent.error_classifier import FailoverReason
+    direct = {'provider':'nous','model':'m','quota_group':'a'}
+    proxy = {'provider':'custom','model':'m','base_url':'http://localhost:8797/v1','quota_group':'a'}
+    independent = {'provider':'openai-codex','model':'other'}
+    for reason, expected in [(FailoverReason.rate_limit,[independent]), (FailoverReason.server_error,[proxy,independent])]:
+        agent=SimpleNamespace(provider='nous',model='m',base_url='https://example.invalid/v1',_fallback_chain=[direct,proxy,independent],_fallback_index=1,_unavailable_fallback_keys=set())
+        seen=[]
+        def skip(agent,fb,*args):
+            seen.append(fb)
+            return True
+        with patch('agent.fallback_cooldown.switch_deferred_by_reset',return_value=False), patch('agent.fallback_cooldown._arm_rate_limit_cooldown',return_value=None), patch.object(helpers,'_should_skip_fallback_candidate',side_effect=skip), patch.object(helpers,'_fallback_chain_exhausted',return_value=False):
+            assert helpers.try_activate_fallback(agent,reason) is False
+        assert seen==expected

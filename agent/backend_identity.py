@@ -131,3 +131,22 @@ def should_skip_candidate(
     True when it is the same backend as ``failed`` along the axis ``scope`` invalidated.
     Every fallback/dedup/skip site must call this."""
     return _SCOPE_PREDICATES.get(scope, same_deployment)(candidate, failed)
+
+
+def same_configured_quota_group(current: BackendIdentity, candidate: dict, entries: list[dict]) -> bool:
+    """Explicitly equivalent quota surfaces, never inferred from provider or model.
+
+    An unspecified endpoint inherits the provider endpoint. Conflicting or absent
+    metadata never suppresses a candidate. Call only for quota failures.
+    """
+    group = candidate.get("quota_group")
+    if not isinstance(group, str) or not group.strip():
+        return False
+    matches = []
+    for entry in entries:
+        identity = BackendIdentity.build(entry.get("provider"), entry.get("model"), entry.get("base_url"))
+        if (identity.provider and identity.provider == current.provider
+                and identity.model and identity.model == current.model
+                and (not identity.base_url or identity.base_url == current.base_url)):
+            matches.append(entry.get("quota_group"))
+    return bool(matches) and all(value == group for value in matches)
