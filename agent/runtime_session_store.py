@@ -194,7 +194,8 @@ class WorkerRPC:
                     self._drop()
                     link = self._connection()
                     link.send(request_id, message)
-                response = link.receive(20)
+                # Owner transcript writes may wait 60s; do not abandon a live receipt.
+                response = link.receive(90 if method == 'worker.persist' else 20)
             except BaseException:
                 # Outcome unknown once sent: surface the error and never resend; the next call redials.
                 self._drop()
