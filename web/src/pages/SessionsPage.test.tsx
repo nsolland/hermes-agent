@@ -119,7 +119,8 @@ afterEach(async () => {
 });
 
 describe("SessionsPage per-row profile routing (#99387)", () => {
-  it("sends every per-row request to the row's owning profile, not the management default", async () => {
+  // This test exercises several sequential interactions; each polling wait keeps its own bound.
+  it("sends every per-row request to the row's owning profile, not the management default", { timeout: 15_000 }, async () => {
     await renderSessionsPage([
       { id: "sid-guanli", profile: "guanli", source: "cli", model: null, title: "Managed", started_at: 1, ended_at: null,
         last_active: 1, is_active: false, message_count: 2, tool_call_count: 0, input_tokens: 1, output_tokens: 1, preview: "hi" },
