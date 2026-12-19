@@ -42,7 +42,7 @@ def _quest(tmp_path: Path, branches: list[Branch], mandate: str = "test mandate"
 
 
 def _run(tmp_path: Path, quest: Quest, script, *, session_id: str | None = None, max_turns: int = 6):
-    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir="/tmp"))
+    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir=tmp_path))
     calls: list[str] = []
     decisions: list = []
 
@@ -60,7 +60,7 @@ def _run(tmp_path: Path, quest: Quest, script, *, session_id: str | None = None,
 
 def _run_prompt_script(tmp_path: Path, quest: Quest, script_fn, *, session_id: str | None = None, max_turns: int = 6):
     """Run a quest whose model responds based on the prompt it receives."""
-    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir="/tmp"))
+    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir=tmp_path))
     calls: list[str] = []
     decisions: list = []
 
@@ -210,7 +210,7 @@ def test_compression_resume_preserves_branches_evidence_and_next_action(tmp_path
     assert loaded.branches[0].last_evidence
     assert loaded.history
     # Resume with a fresh controller; b is still executable and the next action survives.
-    resume_work = Path(tempfile.mkdtemp(prefix="quest-continuity-resume-", dir="/tmp"))
+    resume_work = Path(tempfile.mkdtemp(prefix="quest-continuity-resume-", dir=tmp_path))
     resumed = QuestController(loaded, cwd=str(resume_work), session_id="sess-compress")
     decision = resumed.evaluate_after_turn("resume after compression")
     assert decision.should_continue is True
