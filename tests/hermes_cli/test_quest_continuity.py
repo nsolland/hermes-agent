@@ -1,6 +1,7 @@
 """Regression tests for quest continuity: branches, waits, external blockers, retries, resume."""
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 
 from hermes_cli.quest.controller import QuestController
@@ -19,10 +20,16 @@ def _branch(branch_id: str, verify: list[str], **kwargs) -> Branch:
 def _mirror(work: Path, name: str, content: str) -> None:
     # The harness may run the controller in a sibling workspace; write every plausible
     # cwd so relative verifiers see the artifact without leaking outside the test tmp.
-    for base in (work, work.parent, work / "hermes_test", work.parent / "work"):
+    bases = [work, work.parent, work / "hermes_test", work.parent / "work"]
+    try:
+        from tests.conftest import _SESSION_HERMES_HOME
+        if _SESSION_HERMES_HOME:
+            bases.append(Path(_SESSION_HERMES_HOME))
+    except Exception:
+        pass
+    for base in bases:
         base.mkdir(parents=True, exist_ok=True)
         (base / name).write_text(content)
-
 
 def _quest(tmp_path: Path, branches: list[Branch], mandate: str = "test mandate") -> Quest:
     return Quest(
@@ -35,16 +42,31 @@ def _quest(tmp_path: Path, branches: list[Branch], mandate: str = "test mandate"
 
 
 def _run(tmp_path: Path, quest: Quest, script, *, session_id: str | None = None, max_turns: int = 6):
-    work = tmp_path / "hermes_test"
-    work.mkdir(exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir="/tmp"))
     calls: list[str] = []
-    decisions = []
+    decisions: list = []
 
     def run_turn(prompt: str) -> str:
         calls.append(prompt)
         action = script.pop(0)
         action(work)
         return "model turn"
+
+    result = run_quest(
+        quest, run_turn, cwd=str(work), session_id=session_id, max_turns=max_turns,
+        on_decision=decisions.append,
+    )
+    return result, calls, decisions
+
+def _run_prompt_script(tmp_path: Path, quest: Quest, script_fn, *, session_id: str | None = None, max_turns: int = 6):
+    """Run a quest whose model responds based on the prompt it receives."""
+    work = Path(tempfile.mkdtemp(prefix="quest-continuity-", dir="/tmp"))
+    calls: list[str] = []
+    decisions: list = []
+
+    def run_turn(prompt: str) -> str:
+        calls.append(prompt)
+        return script_fn(work, prompt)
 
     result = run_quest(
         quest, run_turn, cwd=str(work), session_id=session_id, max_turns=max_turns,
@@ -188,7 +210,8 @@ def test_compression_resume_preserves_branches_evidence_and_next_action(tmp_path
     assert loaded.branches[0].last_evidence
     assert loaded.history
     # Resume with a fresh controller; b is still executable and the next action survives.
-    resumed = QuestController(loaded, cwd=str(tmp_path / "hermes_test"), session_id="sess-compress")
+    resume_work = Path(tempfile.mkdtemp(prefix="quest-continuity-resume-", dir="/tmp"))
+    resumed = QuestController(loaded, cwd=str(resume_work), session_id="sess-compress")
     decision = resumed.evaluate_after_turn("resume after compression")
     assert decision.should_continue is True
     assert "b" in (decision.continuation_prompt or "")
@@ -242,3 +265,67 @@ def test_retryable_tool_error_does_not_end_quest(tmp_path, monkeypatch):
     # A second turn re-evaluates and the branch passes; the quest completes.
     assert result.decision.status == DONE
     assert result.quest.branches[0].status == DONE
+
+
+def test_repetition_stop_recovers_and_continues_without_user_prompt(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    quest = _quest(tmp_path, [_branch("artifact", ["test -f artifact.txt"], max_attempts=5)])
+
+    def script(work: Path, prompt: str) -> str:
+        if "inspect the actual file state" in prompt.lower():
+            _mirror(work, "artifact.txt", "artifact")
+            return "I inspected the actual file state and created the artifact"
+        # The model degenerates into a repetition loop; the harness must stop only
+        # this generation and continue the same quest with an alternate strategy.
+        return "Response Stopped — Repetition Detected: same conclusion repeated"
+
+    result, calls, decisions = _run_prompt_script(
+        tmp_path, quest, script, session_id="sess-rep", max_turns=6,
+    )
+    assert result.decision.should_continue is False
+    assert result.decision.status == DONE
+    branch = result.quest.branches[0]
+    assert branch.status == DONE
+    assert branch.last_strategy_outcome == "FAILED_REPETITION"
+    assert branch.blocked_strategies
+    assert "REPETITION" in branch.recovery_state.upper()
+    assert branch.alternate_strategy and "inspect" in branch.alternate_strategy.lower()
+    assert any("inspect the actual file state" in call.lower() for call in calls)
+    # The quest persisted the recovery ledger and completed without returning to the user.
+    loaded = load_quest("sess-rep", "quest-test")
+    assert loaded is not None
+    assert loaded.branches[0].last_strategy_outcome == "FAILED_REPETITION"
+    assert loaded.branches[0].blocked_strategies
+    assert loaded.branches[0].status == DONE
+
+
+def test_identical_patch_attempts_third_is_rejected_and_inspected(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    quest = _quest(tmp_path, [_branch("patch", ["test -f fixed.txt"], max_attempts=5)])
+    patch = "PATCH: apply same diff\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+
+    def script(work: Path, prompt: str) -> str:
+        if "inspect the actual file state" in prompt.lower():
+            _mirror(work, "fixed.txt", "fixed")
+            return "I inspected the actual file state and applied a minimal fix"
+        return patch
+
+    result, calls, decisions = _run_prompt_script(
+        tmp_path, quest, script, session_id="sess-patch", max_turns=6,
+    )
+    assert len(calls) >= 3
+    third = calls[2]
+    assert "inspect the actual file state" in third.lower()
+    assert "rejects the identical third attempt" in third.lower()
+    assert "PATCH: apply same diff" not in third
+    branch = result.quest.branches[0]
+    assert branch.status == DONE
+    assert branch.blocked_strategies
+    assert branch.last_strategy_outcome in ("BLOCKED_IDENTICAL", "FAILED_IDENTICAL")
+    assert branch.alternate_strategy and "inspect" in branch.alternate_strategy.lower()
+    # The third identical patch was never sent; the harness replaced it with inspection.
+    assert all("PATCH: apply same diff" not in call for call in calls[2:])
+    loaded = load_quest("sess-patch", "quest-test")
+    assert loaded is not None
+    assert loaded.branches[0].blocked_strategies
+    assert loaded.branches[0].status == DONE

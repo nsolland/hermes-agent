@@ -28,6 +28,19 @@ _REPETITION_STOPPED = repetition_copy(
     "so the repeated output was discarded.",
     "; refusing to return a",
 )
+# Repetition stop is a generation-level recovery event, not a quest termination:
+# preserve the task/branch/evidence/tool state, ask for one new concrete strategy,
+# and let the loop continue. Only after several recovery rounds do we surface a
+# hard stop; the quest controller/runner remains responsible for branch-level
+# continuation and must not be replaced by this generic cap.
+_REPETITION_RECOVERY_NUDGE = (
+    "[Recovery: the previous reply degenerated into a repetition loop and was stopped. "
+    "The task, branch state, evidence and tool results are preserved. Do not repeat the same "
+    "argument, patch, command or conclusion. Inspect the actual file state/tool results and choose "
+    "a new concrete action. If a branch is genuinely blocked externally, classify it and continue "
+    "independent work. Continue the original task automatically; do not return to the user while "
+    "executable work remains.]"
+)
 logger = logging.getLogger("agent.conversation_loop")
 
 # Request-tail hint (never stored) when the model answers with the compaction handoff itself.
@@ -355,6 +368,28 @@ def finish_text_response(
         and is_runaway_repetition(final_response)
     ):
         line, user_response, error = _REPETITION_STOPPED
+        attempts = int(getattr(agent, "_repetition_recovery_attempts", 0) or 0)
+        if attempts < 4:
+            agent._repetition_recovery_attempts = attempts + 1
+            agent._last_strategy_outcome = "FAILED_REPETITION"
+            agent._recovery_state = (
+                f"FAILED_REPETITION: generation stopped after {attempts + 1} repetition round(s); "
+                f"task/branch/evidence/tool state preserved; recovery round {attempts + 1}/4"
+            )
+            # Do not deliver the looped text. Insert a neutral assistant row so the
+            # transcript stays role-alternated, then a user recovery correction; the
+            # loop issues a fresh generation with a new strategy.
+            interim = {
+                "role": "assistant",
+                "content": "[response stopped: repetition loop]",
+                "finish_reason": "incomplete",
+            }
+            append_message(messages, interim)
+            agent._emit_interim_assistant_message(interim)
+            append_message(messages, {"role": "user", "content": _REPETITION_RECOVERY_NUDGE})
+            agent._session_messages = messages
+            final_response = None
+            return _verdict("continue")
         agent._vprint(f"{agent.log_prefix}{line}", force=True, diagnostic=True)
         agent._cleanup_task_resources(effective_task_id)
         agent._persist_session(messages, conversation_history)

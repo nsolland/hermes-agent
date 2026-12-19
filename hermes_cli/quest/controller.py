@@ -1,6 +1,9 @@
 """Deterministic quest control: continue while an authorized executable branch remains."""
 from __future__ import annotations
 
+import difflib
+import hashlib
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -78,6 +81,25 @@ def _continuation_prompt(quest: Quest) -> str:
         lines.append("")
         lines.append("Waiting branches — do not re-poke; continue independent work:")
         lines.extend(_branch_line(b) for b in waiting)
+    recovery_branches = [b for b in executable if b.blocked_strategies or b.recovery_state]
+    if recovery_branches:
+        lines.extend([
+            "",
+            "Recovery — blocked/repeated strategies (do not repeat these):",
+        ])
+        for b in recovery_branches:
+            lines.append(
+                f"- {b.id}: {b.recovery_state or 'blocked strategy'} "
+                f"(last kind: {b.last_strategy_kind or 'unknown'}; "
+                f"blocked fingerprint: {b.last_strategy_fingerprint[:12] or 'n/a'}; "
+                f"attempts: {b.strategy_attempts})"
+            )
+            lines.append(f"  alternate: {b.alternate_strategy or 'inspect the actual file state and choose a new action'}")
+        lines.append(
+            "  Inspect the actual file state (ls/cat/git diff/status) before acting. If the same patch, "
+            "command or argument failed twice, the harness has already rejected the third identical "
+            "attempt; do not resend it. Choose a new action or record a concrete external blocker."
+        )
     lines.extend([
         "",
         "Rules: keep working while any branch is open/retry. If a tool error is retryable, retry or use "
@@ -87,6 +109,137 @@ def _continuation_prompt(quest: Quest) -> str:
         "waiting, report the remaining external actions and stop.",
     ])
     return "\n".join(lines)
+
+
+REPETITION_MARKERS = (
+    "response stopped — repetition detected",
+    "response stopped - repetition detected",
+    "repetition detected",
+    "_runaway_repetition",
+)
+MAX_IDENTICAL_STRATEGY_FAILURES = 2
+_TOOL_ERROR_HINTS = (
+    "command not found", "permission denied", "traceback", "http 5", "http 4",
+    "exit 127", "exit 126", "connection reset", "connection refused", "timeout",
+)
+_PATCH_HINTS = ("diff --git", "@@ ", "apply_patch", "git apply", "patch -p", "+++ b/", "--- a/")
+
+
+def _response_fingerprint(text: str) -> str:
+    """Stable fingerprint of a model strategy, ignoring whitespace/boilerplate."""
+    normalized = re.sub(r"\s+", " ", (text or "")).strip().lower()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:20]
+
+
+def _similar_text(left: str, right: str, threshold: float = 0.90) -> bool:
+    a = re.sub(r"\s+", " ", (left or "")).strip().lower()
+    b = re.sub(r"\s+", " ", (right or "")).strip().lower()
+    if not a or not b:
+        return False
+    return difflib.SequenceMatcher(None, a, b).ratio() >= threshold
+
+
+def _response_kind(text: str, branch_error: str = "") -> str:
+    """Classify the model's current strategy so recovery can be per-loop-type.
+
+    model_text: a repeated conclusion/argument or a repetition-stopped generation.
+    patch: an identical patch/diff/apply attempt.
+    tool: a tool/command failure (missing tool, permission, transport error).
+    verifier: the branch's external check still reports the same failure.
+    """
+    low = (text or "").lower()
+    if any(marker in low for marker in REPETITION_MARKERS):
+        return "model_text"
+    if any(hint in low for hint in _PATCH_HINTS):
+        return "patch"
+    if any(hint in low for hint in _TOOL_ERROR_HINTS):
+        return "tool"
+    if branch_error:
+        return "verifier"
+    return "model_text"
+
+
+def _alternate_for(kind: str) -> str:
+    return {
+        "model_text": "state one concrete next action, inspect the actual file state, and continue; do not repeat the same conclusion",
+        "patch": "inspect the actual file state (ls/cat/git diff/status), then apply a minimal targeted change or use the branch fallback; never resend the identical patch",
+        "tool": "use the branch's alternate route or a different tool/inspect the actual error; if the tool is unavailable, record the concrete blocker and continue other branches",
+        "verifier": "inspect the actual state and inputs, adjust the work or use the branch fallback, then re-run the verifier; do not retry the identical failed check",
+    }.get(kind, "inspect the actual file state and choose a new action")
+
+
+def _update_branch_strategy(branch: Branch, last_response: str) -> None:
+    """Retire a repeated/blocked strategy without parking the executable branch.
+
+    The branch stays OPEN/RETRY so the runner can continue the quest. The blocked
+    fingerprint is recorded so the next turn cannot silently resend the same
+    patch/command/conclusion; the continuation prompt asks for an inspection and
+    an alternate strategy. Persistence lives on Branch, so compression/resume
+    keeps the ledger.
+    """
+    fp = _response_fingerprint(last_response)
+    kind = _response_kind(last_response, branch.last_error)
+    is_repetition = any(marker in (last_response or "").lower() for marker in REPETITION_MARKERS)
+    previous_fp = branch.last_strategy_fingerprint
+    previous_response = branch.last_strategy_response or ""
+
+    if is_repetition:
+        branch.strategy_attempts += 1
+        branch.last_strategy_fingerprint = fp
+        branch.last_strategy_kind = "model_text"
+        branch.last_strategy_outcome = "FAILED_REPETITION"
+        branch.last_strategy_response = ((previous_response + "\n" + (last_response or ""))[-4000:])
+        if fp not in branch.blocked_strategies:
+            branch.blocked_strategies.append(fp)
+        branch.recovery_state = (
+            f"FAILED_REPETITION: generation stopped after {branch.strategy_attempts} repetition(s); "
+            f"branch state/evidence/tool results preserved; blocked strategy {fp[:12]}; "
+            f"inspect the actual file state and choose a new action"
+        )
+        branch.alternate_strategy = _alternate_for("model_text")
+        return
+
+    if previous_fp and (fp == previous_fp or _similar_text(last_response, previous_response)):
+        branch.strategy_attempts += 1
+        blocked = fp in branch.blocked_strategies
+        branch.last_strategy_fingerprint = fp
+        branch.last_strategy_kind = kind
+        branch.last_strategy_outcome = "BLOCKED_IDENTICAL" if blocked else "FAILED_IDENTICAL"
+        branch.last_strategy_response = ((previous_response + "\n" + (last_response or ""))[-4000:])
+        if fp not in branch.blocked_strategies:
+            branch.blocked_strategies.append(fp)
+        branch.recovery_state = (
+            f"{branch.last_strategy_outcome}: {kind} strategy repeated {branch.strategy_attempts}x; "
+            f"blocked strategy {fp[:12]}; the harness rejects the identical third attempt and "
+            f"replaces it with inspection of the actual file state"
+        )
+        branch.alternate_strategy = _alternate_for(kind)
+        return
+
+    if fp in branch.blocked_strategies:
+        # The model tried a strategy the harness already retired: reject it and
+        # force the inspection/alternate path rather than accepting a third identical attempt.
+        branch.strategy_attempts += 1
+        branch.last_strategy_fingerprint = fp
+        branch.last_strategy_kind = kind
+        branch.last_strategy_outcome = "BLOCKED_IDENTICAL"
+        branch.last_strategy_response = ((previous_response + "\n" + (last_response or ""))[-4000:])
+        branch.recovery_state = (
+            f"BLOCKED_IDENTICAL: {kind} strategy {fp[:12]} is blocked; the third identical "
+            f"attempt was rejected by the harness and replaced with inspection of the actual file state"
+        )
+        branch.alternate_strategy = _alternate_for(kind)
+        return
+
+    # New, not-yet-blocked strategy.
+    branch.strategy_attempts = 1
+    branch.last_strategy_fingerprint = fp
+    branch.last_strategy_kind = kind
+    branch.last_strategy_outcome = "executed"
+    branch.last_strategy_response = (last_response or "")[-4000:]
+    branch.recovery_state = ""
+    if not branch.alternate_strategy:
+        branch.alternate_strategy = _alternate_for(kind)
 
 
 class QuestController:
@@ -206,6 +359,12 @@ class QuestController:
             branch.status = OPEN
             branch.last_error = f"work remains: {_clip(error, 1200)}" if error else "work remains: no external verification yet"
             continue
+
+        # Retire repeated/blocked strategies per branch. A repeated strategy is a
+        # harness recovery event, not an external blocker and not a quest-ending event.
+        for branch in quest.branches:
+            if branch.status in EXECUTABLE:
+                _update_branch_strategy(branch, last_response or "")
 
         executable = [b for b in quest.branches if b.status in EXECUTABLE]
         if executable:

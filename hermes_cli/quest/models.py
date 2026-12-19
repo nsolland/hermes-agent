@@ -40,6 +40,17 @@ class Branch:
     last_error: str = ""
     last_evidence: str = ""
     updated_at: float = 0.0
+    # Strategy/recovery ledger. A branch remains executable when a *strategy* is
+    # repeated or blocked; only the strategy is retired so the model can inspect
+    # the real state and choose a new action. The ledger survives compression.
+    last_strategy_fingerprint: str = ""
+    last_strategy_kind: str = ""
+    last_strategy_outcome: str = ""
+    last_strategy_response: str = ""
+    strategy_attempts: int = 0
+    blocked_strategies: list[str] = field(default_factory=list)
+    recovery_state: str = ""
+    alternate_strategy: str = ""
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -64,6 +75,14 @@ class Branch:
             last_error=str(data.get("last_error") or ""),
             last_evidence=str(data.get("last_evidence") or ""),
             updated_at=float(data.get("updated_at") or 0.0),
+            last_strategy_fingerprint=str(data.get("last_strategy_fingerprint") or ""),
+            last_strategy_kind=str(data.get("last_strategy_kind") or ""),
+            last_strategy_outcome=str(data.get("last_strategy_outcome") or ""),
+            last_strategy_response=str(data.get("last_strategy_response") or ""),
+            strategy_attempts=int(data.get("strategy_attempts") or 0),
+            blocked_strategies=[str(x) for x in (data.get("blocked_strategies") or []) if str(x).strip()],
+            recovery_state=str(data.get("recovery_state") or ""),
+            alternate_strategy=str(data.get("alternate_strategy") or ""),
         )
 
 

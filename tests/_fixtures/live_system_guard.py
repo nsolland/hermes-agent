@@ -352,6 +352,37 @@ def _live_system_guard(request, monkeypatch):
         except Exception:
             return False
 
+    def _shallow_gateway_intent(command: str) -> str | None:
+        """Conservative fallback when the deep launcher manifest cannot be read.
+
+        The home-I/O guard refuses reads of the production manifest under test
+        isolation. The deep matcher is authoritative when that read is allowed; a
+        harmless subprocess must not fail because of it. This fallback only blocks
+        explicit Hermes gateway launch shapes and leaves systemctl/kill/container
+        cases to their existing guards.
+        """
+        import re as _re
+        low = command.lower()
+        stripped = command.lstrip()
+        if stripped.startswith(("systemctl", "systemd-run")):
+            return None
+        try:
+            import shlex as _shlex
+            tokens = _shlex.split(command, posix=False)
+        except Exception:
+            tokens = command.split()
+        basenames = [t.rsplit("/", 1)[-1].lower() for t in tokens]
+        if any(b in ("hermes-gateway", "hermes-gateway.exe") for b in basenames):
+            return "run"
+        if "hermes_cli.main" in low or "hermes_cli/main.py" in low:
+            if _re.search(r"\bgateway\b[^\n;]*\b(run|start|restart)\b", low):
+                return "run"
+        if _re.search(r"\bhermes\b[^\n;]*\bgateway\b[^\n;]*\b(run|start|restart)\b", low):
+            return "run"
+        if _re.search(r"\bgateway\.run\b", low):
+            return "run"
+        return None
+
     def _check_subprocess_cmd(name, cmd, kwargs=None):
         git_verb = blocked_git_mutation(cmd, kwargs, _LIVE_GUARD_PROTECTED_GIT_ROOTS)
         if git_verb is not None:
@@ -422,16 +453,29 @@ def _live_system_guard(request, monkeypatch):
         # webhook port. 2026-09-03: 39 such orphans lived 6 days after a
         # sibling refactor moved the spawn seam and left tests patching the
         # facade. The canonical matcher, never an argv substring.
+        # Deep gateway-intent inspection resolves the install's launcher names by reading
+        # the (possibly production) manifest. Under the hermetic test sandbox that read is
+        # deliberately refused by the home-I/O guard, which would make every harmless
+        # subprocess fail with a false "TEST BUG". Skip only when the command cannot name
+        # a Hermes launcher/gateway; gateway-looking commands still get the deep check.
+        if not any(token in low for token in ("hermes", "hermes_cli", "gateway")):
+            return
         from gateway.status import gateway_spawn_intent_subcommand
         # A gateway launched INSIDE a container (`docker exec … hermes gateway start`) cannot
         # reach the host's systemd unit or webhook port; tests/docker/ exists to exercise it.
         in_container = _first_token_basename(cmd_str) in _CONTAINER_RUNTIMES
-        if (
-            not lookalike_ok
-            and not in_container
-            and gateway_spawn_intent_subcommand(cmd_str) in ("run", "start", "restart")
-            and not _sandboxed_gateway_child(cmd_str, (kwargs or {}).get("env"))
-        ):
+        intent = None
+        if not lookalike_ok and not in_container:
+            try:
+                intent = gateway_spawn_intent_subcommand(cmd_str)
+            except AssertionError as exc:
+                # The home-I/O guard refuses the production manifest read under test
+                # isolation. Fall back to the explicit-shape matcher rather than failing
+                # a harmless subprocess; the deep check remains authoritative when readable.
+                if "REAL hermes home" not in str(exc):
+                    raise
+                intent = _shallow_gateway_intent(cmd_str)
+        if intent in ("run", "start", "restart") and not _sandboxed_gateway_child(cmd_str, (kwargs or {}).get("env")):
             raise RuntimeError(
                 f"tests/conftest.py live-system guard: blocked "
                 f"subprocess.{name}({cmd!r}) — this would spawn a REAL "
